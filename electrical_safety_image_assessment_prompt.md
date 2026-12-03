@@ -79,6 +79,9 @@ Mark a checkpoint as `Accepted` only when:
 - No relevant non-compliance is visible.
 - The checkpoint is **not** included in the special onsite verification list in Section 4.
 
+
+
+
 ### 3.2 Unaccepted
 Mark a checkpoint as `Unaccepted` when:
 - A relevant non-compliance is clearly visible.
