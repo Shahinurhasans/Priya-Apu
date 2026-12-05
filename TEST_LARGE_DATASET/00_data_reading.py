@@ -48,14 +48,18 @@ STATUS_MAP = {
     "onsite verification": "Onsite Verification",
 }
 
-# (excel_file, image_folder, file_prefix, img_col, es_col, status_col, source_tag)
+# (excel_file, image_folder, file_prefix, img_col, es_col, status_col, source_tag, id_range)
+# id_range=(lo, hi) ensures zero overlap across the three BD_P_01 Excel files:
+#   BD_P_01_01_280.xlsx  -> images 1..280
+#   BD_P_01_280_380.xlsx -> images 281..380
+#   BD_P_01_380_552.xlsx -> images 381..552
 SOURCES = [
-    ("BD_P_01_01_280.xlsx",   "BD_PHASE_01", "bd_p_01",  "Image Name",    "ES",            "Status", "BD_P1_1"),
-    ("BD_P_01_280_380.xlsx",  "BD_PHASE_01", "bd_p_01",  "Image Name",    "ES",            "Status", "BD_P1_2"),
-    ("BD_P_01_380_552.xlsx",  "BD_PHASE_01", "bd_p_01",  "Image Name",    "ES",            "Status", "BD_P1_3"),
-    ("BD_P_02_01_200.xlsx",   "BD_PHAGE_02", "bd_p_02",  "Image Name",    "ES",            "Status", "BD_P2"),
-    ("Unknown_Phase_01.xlsx", "UNK_P_01",    "unk_p_01", "Img Reference", "ES Reference",  "Status", "UNK_P1"),
-    ("Unknown_Phase_02.xlsx", "UNK_P_02",    "unk_p_02", "Photo",         "ES Checkpoint", "Status", "UNK_P2"),
+    ("BD_P_01_01_280.xlsx",   "BD_PHASE_01", "bd_p_01",  "Image Name",    "ES",            "Status", "BD_P1_1", (1, 280)),
+    ("BD_P_01_280_380.xlsx",  "BD_PHASE_01", "bd_p_01",  "Image Name",    "ES",            "Status", "BD_P1_2", (281, 380)),
+    ("BD_P_01_380_552.xlsx",  "BD_PHASE_01", "bd_p_01",  "Image Name",    "ES",            "Status", "BD_P1_3", (381, 552)),
+    ("BD_P_02_01_200.xlsx",   "BD_PHAGE_02", "bd_p_02",  "Image Name",    "ES",            "Status", "BD_P2",   None),
+    ("Unknown_Phase_01.xlsx", "UNK_P_01",    "unk_p_01", "Img Reference", "ES Reference",  "Status", "UNK_P1",  None),
+    ("Unknown_Phase_02.xlsx", "UNK_P_02",    "unk_p_02", "Photo",         "ES Checkpoint", "Status", "UNK_P2",  None),
 ]
 
 def normalize_es(val):
@@ -81,7 +85,7 @@ def resolve_image(raw_name, prefix, disk_map):
 
 def load_all_data():
     dfs = []
-    for xl_file, img_folder, prefix, img_col, es_col, st_col, tag in SOURCES:
+    for xl_file, img_folder, prefix, img_col, es_col, st_col, tag, id_range in SOURCES:
         xl_path = os.path.join(EXCEL_DIR, xl_file)
         img_dir = os.path.join(IMG_ROOT, img_folder)
         disk_map = {
@@ -102,6 +106,13 @@ def load_all_data():
         n_no_es  = int(df["ES"].isna().sum())
         n_no_st  = int(df["Status"].isna().sum())
         df = df.dropna(subset=["Image", "ES", "Status"]).copy()
+
+        # Restrict BD_P_01 files to their non-overlapping image ID ranges
+        if id_range is not None:
+            lo, hi = id_range
+            img_num = df["Image"].str.extract(r"(\d+)\.")[0].astype(int)
+            df = df[(img_num >= lo) & (img_num <= hi)].copy()
+
         df["img_path"] = df["Image"].apply(lambda x: os.path.join(img_dir, x))
         print(
             f"{xl_file:24s} | raw={n_raw:4d} | valid={len(df):4d} | "
@@ -111,6 +122,8 @@ def load_all_data():
         dfs.append(df)
 
     df_all = pd.concat(dfs, ignore_index=True)
+    n_overlap = int((df_all.groupby("Image")["source"].nunique() > 1).sum())
+    assert n_overlap == 0, f"Found {n_overlap} images overlapping across sources!"
     before_dedup = len(df_all)
 
     # Deduplicate overlapping (Image, ES) pairs by safety priority
