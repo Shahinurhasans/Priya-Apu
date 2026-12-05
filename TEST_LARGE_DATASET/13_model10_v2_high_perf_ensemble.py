@@ -103,7 +103,9 @@ class V2DualPoolAuditNet(nn.Module):
         st_logits = self.status_head(torch.cat([feat.unsqueeze(1).expand(-1, self.num_es, -1), emb], dim=-1))
         return es_logits, st_logits
 
-def asl_loss(logits, y, gamma_neg=3.0, gamma_pos=0.0, clip=0.05, eps=1e-8):
+def asl_loss(logits, y, gamma_neg=3.0, gamma_pos=0.0, clip=0.05, eps=1e-6):
+    logits = logits.float()
+    y = y.float()
     p = torch.sigmoid(logits)
     p_m = (p - clip).clamp(min=0.0) if clip > 0 else p
     lp = y * torch.log(p.clamp(min=eps)) * (1.0 - p).pow(gamma_pos)
@@ -228,9 +230,11 @@ def train_v2_fast(tag, timm_name, save_filename, epochs=25, bs_per_gpu=12, lr_bb
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
                 el, sl = net_gpu(bx)
-                loss_es = 0.5 * asl_loss(el, by_es) + 1.5 * bce_light(el, by_es)
-                loss_st = ce_fn(sl.reshape(-1, 3), by_st.reshape(-1))
-                loss = loss_es + loss_st
+            # Compute losses in FP32 to prevent FP16 log/eps underflow -> NaN
+            el_f, sl_f = el.float(), sl.float()
+            loss_es = 0.5 * asl_loss(el_f, by_es) + 1.5 * bce_light(el_f, by_es)
+            loss_st = ce_fn(sl_f.reshape(-1, 3), by_st.reshape(-1))
+            loss = loss_es + loss_st
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(net_gpu.parameters(), 1.0)
