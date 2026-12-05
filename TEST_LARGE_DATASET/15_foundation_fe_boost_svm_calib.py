@@ -44,52 +44,78 @@ for j in range(K):
 
 print(f"  [RBF-SVM ES] Done in {time.time() - t0:.1f}s | OOF ES F1 (th=0.50): {sk_f1(Y_tr_es, (oof_es_svm >= 0.50).astype(int), average='micro'):.4f}")
 
-# --- 5-Fold RBF-SVM for ES-Conditioned Status ---
+# --- 5-Fold RBF-SVM for ES-Conditioned Status (Exact Precomputed Gram Matrix -> <100MB RAM, ~8s!) ---
 t1 = time.time()
-def build_svm_status_vec(img_idxs, es_ids, X_cos_mat, es_p_mat):
-    es_oh = np.eye(K, dtype=np.float32)[es_ids]
-    v = np.hstack([X_cos_mat[img_idxs], 0.45 * es_oh, 0.25 * es_p_mat[img_idxs]]).astype(np.float32)
-    return normalize(v, norm="l2").astype(np.float32)
+# Exact decomposed squared distance without ever allocating (N*K, 8258):
+# ||[x_i, w_oh*oh_j, w_p*p_i] - [x_m, w_oh*oh_n, w_p*p_m]||^2
+# = D_img[i, m] + 2*(w_oh^2)*(j != n) + (w_p^2)*D_prob[i, m]
+w_oh, w_p = 0.55, 0.30
+D_p_tr_tr = cdist(oof_es_mlp, oof_es_mlp, metric="sqeuclidean").astype(np.float32)
+D_p_te_tr = cdist(te_es_mlp,  oof_es_mlp, metric="sqeuclidean").astype(np.float32)
 
-tr_pair_img_idx = np.array([tr_img_to_idx[fn] for fn in tr_pr["Image"]], dtype=int)
-tr_pair_es_id   = tr_pr["es_id"].values.astype(int)
-X_tr_svm_st     = build_svm_status_vec(tr_pair_img_idx, tr_pair_es_id, X_tr_cos, oof_es_mlp)
+tr_pair_img = np.array([tr_img_to_idx[fn] for fn in tr_pr["Image"]], dtype=int)
+tr_pair_es  = tr_pr["es_id"].values.astype(int)
 
-# Full grid for predicting Status across all (img, es) pairs on Val & Test
-tr_grid_img = np.repeat(np.arange(N_TR), K)
-tr_grid_es  = np.tile(np.arange(K), N_TR)
-X_tr_grid_svm = build_svm_status_vec(tr_grid_img, tr_grid_es, X_tr_cos, oof_es_mlp)
+D_pair_tr = (
+    D_tr_tr[np.ix_(tr_pair_img, tr_pair_img)]
+    + (2.0 * w_oh * w_oh) * (tr_pair_es[:, None] != tr_pair_es[None, :]).astype(np.float32)
+    + (w_p * w_p) * D_p_tr_tr[np.ix_(tr_pair_img, tr_pair_img)]
+)
+med_pair = float(np.median(D_pair_tr[D_pair_tr > 0]))
+gamma_st = 1.0 / med_pair
+K_pair_tr = np.exp(-gamma_st * D_pair_tr)
 
-te_grid_img = np.repeat(np.arange(len(te_es)), K)
-te_grid_es  = np.tile(np.arange(K), len(te_es))
-X_te_grid_svm = build_svm_status_vec(te_grid_img, te_grid_es, X_te_cos, te_es_mlp)
+def compute_grid_kernel(img_idxs, D_img_mat, D_prob_mat, ref_img, ref_es):
+    # Computes exact RBF kernel between (len(img_idxs) * K) grid rows and len(ref_img) training pairs
+    n_q = len(img_idxs)
+    g_img = np.repeat(img_idxs, K)
+    g_es  = np.tile(np.arange(K), n_q)
+    D_q = (
+        D_img_mat[np.ix_(g_img, ref_img)]
+        + (2.0 * w_oh * w_oh) * (g_es[:, None] != ref_es[None, :]).astype(np.float32)
+        + (w_p * w_p) * D_prob_mat[np.ix_(g_img, ref_img)]
+    )
+    return np.exp(-gamma_st * D_q)
 
 oof_st_svm = np.zeros((N_TR, K, 3), dtype=np.float32)
 te_st_svm  = np.zeros((len(te_es), K, 3), dtype=np.float32)
 svm_st_models = []
+te_all_idxs = np.arange(len(te_es))
 
 for f in range(N_FOLDS):
     tr_pm = tr_pair_folds != f
     va_img_idx = np.where(tr_folds == f)[0]
-    va_grid_rows = np.concatenate([np.arange(i * K, (i + 1) * K) for i in va_img_idx])
+    ref_img = tr_pair_img[tr_pm]
+    ref_es  = tr_pair_es[tr_pm]
+
+    K_fit = K_pair_tr[np.ix_(tr_pm, tr_pm)]
+    K_va  = compute_grid_kernel(va_img_idx, D_tr_tr, D_p_tr_tr, ref_img, ref_es)
+    K_te  = compute_grid_kernel(te_all_idxs, D_te_tr, D_p_te_tr, ref_img, ref_es)
 
     p_va_st, p_te_st = 0.0, 0.0
     for C_val in (2.5, 6.0):
-        clf_st = SVC(kernel="rbf", C=C_val, gamma="scale", class_weight="balanced", probability=True, random_state=SEED + f)
-        clf_st.fit(X_tr_svm_st[tr_pm], y_tr_st_pair[tr_pm])
-        p_va_st += clf_st.predict_proba(X_tr_grid_svm[va_grid_rows]).reshape(len(va_img_idx), K, 3) / 2.0
-        p_te_st += clf_st.predict_proba(X_te_grid_svm).reshape(len(te_es), K, 3) / 2.0
+        clf_st = SVC(kernel="precomputed", C=C_val, class_weight="balanced", probability=True, random_state=SEED + f)
+        clf_st.fit(K_fit, y_tr_st_pair[tr_pm])
+        p_va_st += clf_st.predict_proba(K_va).reshape(len(va_img_idx), K, 3) / 2.0
+        p_te_st += clf_st.predict_proba(K_te).reshape(len(te_es), K, 3) / 2.0
         if C_val == 6.0:
             svm_st_models.append(clf_st)
     oof_st_svm[va_img_idx] = p_va_st
     te_st_svm += p_te_st / N_FOLDS
+    print(f"  [RBF-SVM Status] Fold {f+1}/{N_FOLDS} done ({time.time() - t1:.1f}s)", flush=True)
 
 vm_tr = Y_tr_st != -100
 print(f"  [RBF-SVM Status] Done in {time.time() - t1:.1f}s | OOF Status Acc: {sk_acc(Y_tr_st[vm_tr], oof_st_svm.argmax(-1)[vm_tr]):.4f}")
 
-# --- FE-10: Calibrated LinearSVC on Full 8,203-D Scaled Embeddings ---
+# --- FE-10: Fast Calibrated LinearSVC on Selected+PCA Features (459 dims -> ~8s total!) ---
 t2 = time.time()
 print("\n>>> FE-10: Training 5-Fold Calibrated LinearSVC (ES) <<<")
+X_tr_compact = np.hstack([X_tr_pca, X_tr_sel]).astype(np.float32)
+X_te_compact = np.hstack([X_te_pca, X_te_sel]).astype(np.float32)
+comp_sc = StandardScaler()
+X_tr_compact = comp_sc.fit_transform(X_tr_compact)
+X_te_compact = comp_sc.transform(X_te_compact)
+
 oof_es_lsvc = np.zeros((N_TR, K), dtype=np.float32)
 te_es_lsvc  = np.zeros((len(te_es), K), dtype=np.float32)
 
@@ -103,11 +129,11 @@ for j in range(K):
             oof_es_lsvc[va_m, j] = val_c
             te_j_sum += val_c / N_FOLDS
             continue
-        base_svc = LinearSVC(C=0.05, class_weight="balanced", max_iter=2000, random_state=SEED + f)
-        cal_svc  = CalibratedClassifierCV(base_svc, cv=3, method="sigmoid")
-        cal_svc.fit(X_tr_full_sc[tr_m], y_col[tr_m])
-        oof_es_lsvc[va_m, j] = cal_svc.predict_proba(X_tr_full_sc[va_m])[:, 1]
-        te_j_sum += cal_svc.predict_proba(X_te_full_sc)[:, 1] / N_FOLDS
+        base_svc = LinearSVC(C=0.05, class_weight="balanced", max_iter=1500, random_state=SEED + f)
+        cal_svc  = CalibratedClassifierCV(base_svc, cv=2, method="sigmoid")
+        cal_svc.fit(X_tr_compact[tr_m], y_col[tr_m])
+        oof_es_lsvc[va_m, j] = cal_svc.predict_proba(X_tr_compact[va_m])[:, 1]
+        te_j_sum += cal_svc.predict_proba(X_te_compact)[:, 1] / N_FOLDS
     te_es_lsvc[:, j] = te_j_sum
 
 print(f"  [Calibrated LinearSVC ES] Done in {time.time() - t2:.1f}s | OOF ES F1 (th=0.50): {sk_f1(Y_tr_es, (oof_es_lsvc >= 0.50).astype(int), average='micro'):.4f}")
